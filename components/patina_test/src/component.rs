@@ -22,7 +22,7 @@ use patina::component::{
     Storage, component,
     service::{
         Service,
-        uefi_services::{event::EventServices, timer_event::TimerEventServices},
+        uefi_services::{event::EventServices, timer_event::TimerEventServices, tpl::TplServices},
     },
 };
 
@@ -113,6 +113,7 @@ impl TestRunner {
         self,
         events: Service<dyn EventServices>,
         timer: Service<dyn TimerEventServices>,
+        tpl: Service<dyn TplServices>,
         recorder: Option<Service<Recorder>>,
         storage: &mut Storage,
     ) -> patina::error::Result<()> {
@@ -121,7 +122,7 @@ impl TestRunner {
         let recorder: &'static Recorder = if let Some(recorder) = recorder {
             *recorder
         } else {
-            let recorder: &'static Recorder = Box::leak(Box::new(Recorder::default()));
+            let recorder: &'static Recorder = Box::leak(Box::new(Recorder::new(tpl)));
             recorder.initialize(&events, storage)?;
             storage.add_service(recorder);
             recorder
@@ -166,7 +167,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    use crate::alloc::{boxed::Box, format};
+    use crate::alloc::boxed::Box;
     use patina::{
         BinaryGuid,
         component::{IntoComponent, Storage, params::Config},
@@ -353,7 +354,7 @@ pub(crate) mod tests {
         assert_eq!(set_timer_calls.load(Ordering::Relaxed), 1);
         recorder.run_manual_tests(&mut storage);
 
-        let output = format!("{recorder}");
+        let output = recorder.summary();
 
         // This test is filtered out, so it is never run and is reported as skipped.
         assert!(output.contains("test_that_fails ... skipped"));
@@ -383,7 +384,7 @@ pub(crate) mod tests {
         assert!(!recorder.is_test_scheduled("test_that_fails"));
         recorder.run_manual_tests(&mut storage);
 
-        let output = format!("{recorder}");
+        let output = recorder.summary();
         assert!(output.contains("  test ... skipped"));
         assert!(output.contains("test_that_fails ... skipped"));
         assert!(output.contains("totals: 0 passes, 0 fails"));
@@ -394,7 +395,7 @@ pub(crate) mod tests {
             .expect("test registration should succeed");
         assert!(recorder.is_test_scheduled("test"));
         recorder.run_manual_tests(&mut storage);
-        let output = format!("{recorder}");
+        let output = recorder.summary();
         assert!(output.contains("  test ... ok (1 passes)"));
         assert!(output.contains("test_that_fails ... skipped"));
 
@@ -405,7 +406,7 @@ pub(crate) mod tests {
             .expect("test registration should succeed");
         assert!(!skip_recorder.is_test_scheduled("test"));
         skip_recorder.run_manual_tests(&mut storage);
-        assert!(format!("{skip_recorder}").contains("  test ... skipped"));
+        assert!(skip_recorder.summary().contains("  test ... skipped"));
     }
 
     #[test]
@@ -430,7 +431,7 @@ pub(crate) mod tests {
         assert!(recorder.is_test_scheduled("test_that_fails"));
 
         recorder.run_manual_tests(&mut storage);
-        let output = format!("{recorder}");
+        let output = recorder.summary();
         assert!(output.contains("test_that_fails ... fail (1 fails, 0 passes)"), "{output}");
         assert!(output.contains("totals: 0 passes, 1 fails"), "{output}");
     }
