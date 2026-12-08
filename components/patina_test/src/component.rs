@@ -21,7 +21,7 @@ use patina::component::{
     Storage, component,
     service::{
         Service,
-        uefi_services::{event::EventServices, timer_event::TimerEventServices},
+        uefi_services::{event::EventServices, timer_event::TimerEventServices, tpl::TplServices},
     },
 };
 
@@ -157,6 +157,7 @@ impl TestRunner {
         self,
         events: Service<dyn EventServices>,
         timer: Service<dyn TimerEventServices>,
+        tpl: Service<dyn TplServices>,
         recorder: Option<Service<Recorder>>,
         storage: &mut Storage,
     ) -> patina::error::Result<()> {
@@ -165,7 +166,7 @@ impl TestRunner {
         let recorder = if let Some(recorder) = recorder {
             recorder
         } else {
-            storage.add_service(Recorder::default());
+            storage.add_service(Recorder::new(tpl));
             let recorder = storage.get_service::<Recorder>().ok_or(patina::error::EfiError::NotFound)?;
             Recorder::initialize(recorder.clone(), &events, storage)?;
             recorder
@@ -186,17 +187,17 @@ impl TestRunner {
         for test_case in test_list {
             // Tests that are skipped or filtered out are still recorded, so they are reported as skipped.
             if !test_case.should_run(self.filters.as_slice()) {
-                recorder.update_record(TestRecord::skipped(test_case));
+                recorder.update_record(TestRecord::skipped(test_case))?;
                 continue;
             }
 
             let record = TestRecord::new(self.debug_mode, test_case, self.fail_callback);
             // Only schedule a run if we have not already scheduled for this test.
-            if !recorder.is_test_scheduled(record.name()) {
+            if !recorder.is_test_scheduled(record.name())? {
                 record.schedule_run(events, timer, recorder, storage)?;
             }
 
-            recorder.update_record(record);
+            recorder.update_record(record)?;
         }
 
         Ok(())
@@ -345,7 +346,7 @@ pub(crate) mod tests {
         test_runner
             .register_tests(Box::leak(Box::new([TEST_CASE3])), &events, &timer, &recorder, &mut storage)
             .expect("test registration should succeed");
-        recorder.run_manual_tests(&mut storage);
+        recorder.run_manual_tests(&mut storage).unwrap();
     }
 
     #[test]
@@ -407,7 +408,7 @@ pub(crate) mod tests {
         assert_eq!(event_group_calls.load(Ordering::Relaxed), 2);
         assert_eq!(timer_event_calls.load(Ordering::Relaxed), 1);
         assert_eq!(set_timer_calls.load(Ordering::Relaxed), 1);
-        recorder.run_manual_tests(&mut storage);
+        recorder.run_manual_tests(&mut storage).unwrap();
 
         let output = format!("{}", *recorder);
 
@@ -435,9 +436,9 @@ pub(crate) mod tests {
             .with_filter(Filter::include("event"))
             .register_tests(Box::leak(Box::new([TEST_CASE1, TEST_CASE3])), &events, &timer, &recorder, &mut storage)
             .expect("test registration should succeed");
-        assert!(!recorder.is_test_scheduled("test"));
-        assert!(!recorder.is_test_scheduled("test_that_fails"));
-        recorder.run_manual_tests(&mut storage);
+        assert!(!recorder.is_test_scheduled("test").unwrap());
+        assert!(!recorder.is_test_scheduled("test_that_fails").unwrap());
+        recorder.run_manual_tests(&mut storage).unwrap();
 
         let output = format!("{}", *recorder);
         assert!(output.contains("  test ... skipped"));
@@ -448,8 +449,8 @@ pub(crate) mod tests {
         TestRunner::default()
             .register_tests(Box::leak(Box::new([TEST_CASE1])), &events, &timer, &recorder, &mut storage)
             .expect("test registration should succeed");
-        assert!(recorder.is_test_scheduled("test"));
-        recorder.run_manual_tests(&mut storage);
+        assert!(recorder.is_test_scheduled("test").unwrap());
+        recorder.run_manual_tests(&mut storage).unwrap();
         let output = format!("{}", *recorder);
         assert!(output.contains("  test ... ok (1 passes)"));
         assert!(output.contains("test_that_fails ... skipped"));
@@ -459,8 +460,8 @@ pub(crate) mod tests {
         TestRunner::default()
             .register_tests(Box::leak(Box::new([TEST_CASE2])), &events, &timer, &skip_recorder, &mut storage)
             .expect("test registration should succeed");
-        assert!(!skip_recorder.is_test_scheduled("test"));
-        skip_recorder.run_manual_tests(&mut storage);
+        assert!(!skip_recorder.is_test_scheduled("test").unwrap());
+        skip_recorder.run_manual_tests(&mut storage).unwrap();
         assert!(format!("{}", *skip_recorder).contains("  test ... skipped"));
     }
 
@@ -481,9 +482,9 @@ pub(crate) mod tests {
             .with_filter(Filter::REQUIRE_MODIFIER_SLOW)
             .register_tests(Box::leak(Box::new([tagged, TEST_CASE3])), &events, &timer, &recorder, &mut storage)
             .expect("test registration should succeed");
-        assert!(recorder.is_test_scheduled("test"));
-        assert!(!recorder.is_test_scheduled("test_that_fails"));
-        recorder.run_manual_tests(&mut storage);
+        assert!(recorder.is_test_scheduled("test").unwrap());
+        assert!(!recorder.is_test_scheduled("test_that_fails").unwrap());
+        recorder.run_manual_tests(&mut storage).unwrap();
         let output = format!("{}", *recorder);
         assert!(output.contains("  test ... ok (1 passes)"));
         assert!(output.contains("test_that_fails ... skipped"));
@@ -508,9 +509,9 @@ pub(crate) mod tests {
             .with_filter(Filter::exclude("test_that_fails"))
             .register_tests(Box::leak(Box::new([TEST_CASE3])), &events, &timer, &recorder, &mut storage)
             .expect("test registration should succeed");
-        assert!(recorder.is_test_scheduled("test_that_fails"));
+        assert!(recorder.is_test_scheduled("test_that_fails").unwrap());
 
-        recorder.run_manual_tests(&mut storage);
+        recorder.run_manual_tests(&mut storage).unwrap();
         let output = format!("{}", *recorder);
         assert!(output.contains("test_that_fails ... fail (1 fails, 0 passes)"), "{output}");
         assert!(output.contains("totals: 0 passes, 1 fails"), "{output}");

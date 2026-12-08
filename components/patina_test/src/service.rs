@@ -28,8 +28,13 @@ use patina::{
             uefi_services::{
                 event::{EventError, EventServices, EventServicesExt, Tpl},
                 timer_event::{TimerEventServices, TimerEventServicesExt, TimerType},
+                tpl::TplServices,
             },
         },
+    },
+    uefi::{
+        boot_services::tpl::Tpl as BootServicesTpl,
+        tpl_mutex::{TplMutex, TplMutexError},
     },
     writelncrlf,
 };
@@ -125,7 +130,11 @@ impl TestRecord {
                         .on_event_group(*guid, Tpl::Callback, move || {
                             // SAFETY: event callbacks are executed in series, so there exists no other mutable access to storage.
                             let mut storage = unsafe { storage.as_mut() };
-                            recorder.with_mut(|records| records.get_mut(name).map(|record| record.run(storage)));
+                            let result =
+                                recorder.with_mut(|records| records.get_mut(name).map(|record| record.run(storage)));
+                            if let Err(error) = result {
+                                log::error!("Failed to run patina_test {name}: {error}");
+                            }
                         })
                         .map(|_| ())
                 }
@@ -135,7 +144,11 @@ impl TestRecord {
                     let timer_event = timer.on_timer_event(Tpl::Callback, move || {
                         // SAFETY: event callbacks are executed in series, so there exists no other mutable access to storage.
                         let mut storage = unsafe { storage.as_mut() };
-                        recorder.with_mut(|records| records.get_mut(name).map(|record| record.run(storage)));
+                        let result =
+                            recorder.with_mut(|records| records.get_mut(name).map(|record| record.run(storage)));
+                        if let Err(error) = result {
+                            log::error!("Failed to run patina_test {name}: {error}");
+                        }
                     })?;
 
                     // Schedule the event to clean up the timer when the RTB event occurs.
@@ -206,21 +219,26 @@ impl TestRecord {
 }
 
 /// A private service to record test results.
-#[derive(IntoService, Default)]
+#[derive(IntoService)]
 #[service(Recorder)]
 pub(crate) struct Recorder {
-    records: spin::Mutex<BTreeMap<&'static str, TestRecord>>,
+    /// Locked at `TPL_CALLBACK` so that the timer and event callbacks that run the tests wait until it is released.
+    records: TplMutex<BTreeMap<&'static str, TestRecord>, Service<dyn TplServices>>,
 }
 
 #[allow(unused)]
 impl Recorder {
+    /// Creates a recorder that uses `tpl` to raise the TPL while the records are locked.
+    pub fn new(tpl: Service<dyn TplServices>) -> Self {
+        Self { records: TplMutex::new(tpl, BootServicesTpl::CALLBACK, BTreeMap::new()) }
+    }
+
     /// Allows updates to the test records via a closure to ensure interior mutability safety.
-    fn with_mut<F, R>(&self, f: F) -> R
+    fn with_mut<F, R>(&self, f: F) -> Result<R, TplMutexError>
     where
         F: FnOnce(&mut BTreeMap<&'static str, TestRecord>) -> R,
     {
-        let mut records = self.records.lock();
-        f(&mut records)
+        self.records.with_checked_lock(f)
     }
 
     /// Registers UEFI event callbacks to log the test results at specific points in the boot process.
@@ -240,7 +258,9 @@ impl Recorder {
             events.on_event_group_self_managed(group, Tpl::Callback, move |event| {
                 // SAFETY: event callbacks are executed in series, so there exists no other mutable access to storage.
                 let storage = unsafe { storage.as_mut() };
-                recorder.run_tests_and_report(storage);
+                if let Err(error) = recorder.run_tests_and_report(storage) {
+                    log::error!("Failed to report patina_test results: {error}");
+                }
                 callback_events.close_event(event);
             })?;
         }
@@ -249,12 +269,12 @@ impl Recorder {
     }
 
     /// Returns true if a test with the given name is already scheduled to run, i.e. it is recorded and not skipped.
-    pub fn is_test_scheduled(&self, test_name: &str) -> bool {
+    pub fn is_test_scheduled(&self, test_name: &str) -> Result<bool, TplMutexError> {
         self.with_mut(|data| data.get(test_name).is_some_and(|record| !record.skipped))
     }
 
     // Updates an existing record or inserts a new record if it does not exist.
-    pub fn update_record(&self, record: TestRecord) {
+    pub fn update_record(&self, record: TestRecord) -> Result<(), TplMutexError> {
         let name = record.test_case.name;
 
         self.with_mut(|data| {
@@ -263,49 +283,50 @@ impl Recorder {
             } else {
                 data.insert(name, record);
             }
-        });
+        })
     }
 
     /// Runs all tests that are triggered by the [`TestTrigger::Manual`] trigger if they have not been run before.
-    pub(crate) fn run_manual_tests(&self, storage: &mut Storage) {
+    pub(crate) fn run_manual_tests(&self, storage: &mut Storage) -> Result<(), TplMutexError> {
         self.with_mut(|data| {
             data.values_mut()
                 .filter(|record| record.test_case.triggers.contains(&TestTrigger::Manual) && record.is_not_triggered())
                 .for_each(|record| record.run(storage));
-        });
-    }
-
-    /// Formats all test records as JSON. This must not allocate because it can be called during `ExitBootServices`.
-    fn json(&self) -> impl Display + '_ {
-        core::fmt::from_fn(move |formatter| {
-            self.with_mut(|records| {
-                formatter.write_str("[")?;
-                for (index, record) in records.values().enumerate() {
-                    if index != 0 {
-                        formatter.write_str(",")?;
-                    }
-                    write!(formatter, "{}", record.json())?;
-                }
-                formatter.write_str("]")
-            })
         })
     }
 
-    fn run_tests_and_report(&self, storage: &mut Storage) {
-        self.run_manual_tests(storage);
-
-        log::info!("{}", *self);
-        log::info!(r#"{{"patina_on_system_unit_test_results":{}}}"#, self.json());
+    /// Formats all test records as JSON. This must not allocate because it can be called during `ExitBootServices`.
+    fn json<'a>(records: &'a BTreeMap<&'static str, TestRecord>) -> impl Display + 'a {
+        core::fmt::from_fn(move |formatter| {
+            formatter.write_str("[")?;
+            for (index, record) in records.values().enumerate() {
+                if index != 0 {
+                    formatter.write_str(",")?;
+                }
+                write!(formatter, "{}", record.json())?;
+            }
+            formatter.write_str("]")
+        })
     }
-}
 
-impl Display for Recorder {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn run_tests_and_report(&self, storage: &mut Storage) -> Result<(), TplMutexError> {
+        self.run_manual_tests(storage)?;
+
+        // The logger may format its arguments above TPL_CALLBACK, where the records cannot be locked, so hold the
+        // lock while logging instead of taking it in the formatters.
         self.with_mut(|records| {
+            log::info!("{}", Self::summary(records));
+            log::info!(r#"{{"patina_on_system_unit_test_results":{}}}"#, Self::json(records));
+        })
+    }
+
+    /// Formats the test records as a human-readable summary.
+    fn summary<'a>(records: &'a BTreeMap<&'static str, TestRecord>) -> impl Display + 'a {
+        core::fmt::from_fn(move |f| {
             let mut total_passes = 0;
             let mut total_fails = 0;
             writelncrlf!(f, "Patina on-system unit-test results:")?;
-            for (name, record) in records.iter() {
+            for (name, record) in records {
                 total_passes += record.pass;
                 total_fails += record.fail;
                 if record.skipped {
@@ -337,6 +358,29 @@ impl Display for Recorder {
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
+impl Default for Recorder {
+    fn default() -> Self {
+        use patina::component::service::uefi_services::tpl::{MockTplServices, PreviousTpl};
+
+        let mut tpl = MockTplServices::new();
+        tpl.expect_raise_tpl()
+            .withf(|tpl| *tpl == Tpl::Callback)
+            .returning(|_| PreviousTpl::from_raw(patina::standard::efi::TPL_APPLICATION));
+        tpl.expect_restore_tpl().return_const(());
+        Self::new(Service::mock(Box::new(tpl)))
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+impl Display for Recorder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.with_mut(|records| write!(f, "{}", Self::summary(records))).map_err(|_| core::fmt::Error)?
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     extern crate std;
 
@@ -356,17 +400,17 @@ mod tests {
         tr1.pass = 2;
         tr1.fail = 1;
         tr1.err_msg = Some("Failure 1");
-        recorder.update_record(tr1);
+        recorder.update_record(tr1).unwrap();
 
         let mut tr2 = TestRecord::new(false, &TEST_CASE3, None);
         tr2.pass = 0;
         tr2.fail = 2;
         tr2.err_msg = Some("Failure 2");
-        recorder.update_record(tr2);
+        recorder.update_record(tr2).unwrap();
 
         let mut tr3 = TestRecord::new(false, &TEST_CASE4, None);
         tr3.pass = 1;
-        recorder.update_record(tr3);
+        recorder.update_record(tr3).unwrap();
 
         let output = format!("{recorder}");
         assert!(output.contains("test ... fail (1 fails, 2 passes): Failure 1"));
@@ -378,12 +422,12 @@ mod tests {
     #[test]
     fn test_recorder_distinguishes_skipped_and_not_triggered_tests() {
         let recorder = Recorder::default();
-        recorder.update_record(TestRecord::new(false, &TEST_CASE4, None));
-        recorder.update_record(TestRecord::skipped(&TEST_CASE5));
+        recorder.update_record(TestRecord::new(false, &TEST_CASE4, None)).unwrap();
+        recorder.update_record(TestRecord::skipped(&TEST_CASE5)).unwrap();
 
         let mut ran = TestRecord::new(false, &TEST_CASE2, None);
         ran.pass = 1;
-        recorder.update_record(ran);
+        recorder.update_record(ran).unwrap();
 
         let output = format!("{recorder}");
         assert!(output.contains("event_triggered_test ... not triggered"));
@@ -391,7 +435,7 @@ mod tests {
         assert!(output.contains("test ... ok (1 passes)"));
         assert!(output.contains("totals: 1 passes, 0 fails"));
 
-        let json = format!("{}", recorder.json());
+        let json = format!("{}", Recorder::json(&recorder.records.checked_lock().unwrap()));
         assert!(json.contains(r#"{"name":"event_triggered_test","pass":0,"fail":0,"skipped":false,"err_msg":null}"#));
         assert!(json.contains(r#"{"name":"timer_triggered_test","pass":0,"fail":0,"skipped":true,"err_msg":null}"#));
         assert!(json.contains(r#"{"name":"test","pass":1,"fail":0,"skipped":false,"err_msg":null}"#));
@@ -408,7 +452,7 @@ mod tests {
 
         test_data.run(&mut storage);
 
-        recorder.update_record(test_data);
+        recorder.update_record(test_data).unwrap();
 
         let output = format!("{recorder}");
         std::println!("{output}");
@@ -427,10 +471,11 @@ mod tests {
         record2.err_msg = Some("Failure");
 
         let recorder = Recorder::default();
-        recorder.update_record(record1);
-        recorder.update_record(record2);
+        recorder.update_record(record1).unwrap();
+        recorder.update_record(record2).unwrap();
 
-        let record = recorder.with_mut(|data| data.get(&TEST_CASE1.name).cloned().expect("Record should exist."));
+        let record =
+            recorder.with_mut(|data| data.get(&TEST_CASE1.name).cloned().expect("Record should exist.")).unwrap();
 
         assert!(record.debug_mode);
         assert_eq!(record.pass, 1);
@@ -438,6 +483,24 @@ mod tests {
         assert_eq!(record.err_msg, Some("Failure"));
         assert!(record.debug_mode);
         assert_eq!(record.callback.len(), 2);
+    }
+
+    #[test]
+    fn test_records_are_locked_at_tpl_callback() {
+        use patina::component::service::uefi_services::tpl::{MockTplServices, PreviousTpl};
+
+        let mut tpl = MockTplServices::new();
+        tpl.expect_raise_tpl()
+            .withf(|tpl| *tpl == Tpl::Callback)
+            .once()
+            .returning(|_| PreviousTpl::from_raw(patina::standard::efi::TPL_APPLICATION));
+        tpl.expect_restore_tpl()
+            .withf(|previous| previous.as_raw() == patina::standard::efi::TPL_APPLICATION)
+            .once()
+            .return_const(());
+        let recorder = Recorder::new(Service::mock(Box::new(tpl)));
+
+        recorder.update_record(TestRecord::new(false, &TEST_CASE1, None)).unwrap();
     }
 
     #[test]
@@ -471,7 +534,7 @@ mod tests {
         let timer: Service<dyn TimerEventServices> = Service::mock(Box::new(MockTimerEventServices::new()));
 
         record.schedule_run(&events, &timer, &recorder, &mut storage).expect("event test scheduling should succeed");
-        recorder.update_record(record);
+        recorder.update_record(record).unwrap();
 
         let mut callback = callback.borrow_mut().take().expect("event callback should be registered");
         callback(dummy_event());
@@ -646,7 +709,7 @@ mod tests {
         let timer: Service<dyn TimerEventServices> = Service::mock(Box::new(timer));
 
         record.schedule_run(&events, &timer, &recorder, &mut storage).expect("timer test scheduling should succeed");
-        recorder.update_record(record);
+        recorder.update_record(record).unwrap();
 
         let mut callback = timer_callback.borrow_mut().take().expect("timer callback should be registered");
         callback(timer_event);
@@ -702,7 +765,7 @@ mod tests {
         storage.add_config(1_i32);
 
         let recorder = Service::mock(Box::new(Recorder::default()));
-        recorder.update_record(TestRecord::new(false, &TEST_CASE1, None));
+        recorder.update_record(TestRecord::new(false, &TEST_CASE1, None)).unwrap();
 
         let events: Service<dyn EventServices> = Service::mock(Box::new(events));
         Recorder::initialize(recorder.clone(), &events, &mut storage).expect("recorder initialization should succeed");
@@ -736,7 +799,7 @@ mod tests {
         let recorder = Recorder::default();
         let mut record = TestRecord::new(false, &TEST_CASE3, None);
         record.fail = 1;
-        recorder.update_record(record);
+        recorder.update_record(record).unwrap();
 
         let output = format!("{recorder}");
         assert!(output.contains("test_that_fails ... fail (1 fails, 0 passes): <no error message>"));
@@ -755,14 +818,21 @@ mod tests {
         let recorder = Recorder::default();
         let mut record = TestRecord::new(false, &TEST_CASE3, None);
         record.fail = 1;
-        recorder.update_record(record);
+        recorder.update_record(record).unwrap();
 
         assert!(core::fmt::write(&mut RejectMissingErrorMessage, format_args!("{recorder}")).is_err());
     }
 
     #[test]
     fn test_recorder_reports_human_readable_and_json_results() {
+        use patina::component::service::uefi_services::tpl::{MockTplServices, PreviousTpl};
+        use std::cell::Cell;
+
         struct TestLogger(std::sync::Mutex<Vec<String>>);
+
+        std::thread_local! {
+            static FORMATTING: Cell<bool> = const { Cell::new(false) };
+        }
 
         impl log::Log for TestLogger {
             fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
@@ -771,7 +841,10 @@ mod tests {
 
             fn log(&self, record: &log::Record<'_>) {
                 if self.enabled(record.metadata()) {
-                    self.0.lock().expect("test log should not be poisoned").push(format!("{}", record.args()));
+                    FORMATTING.set(true);
+                    let message = format!("{}", record.args());
+                    FORMATTING.set(false);
+                    self.0.lock().expect("test log should not be poisoned").push(message);
                 }
             }
 
@@ -783,14 +856,22 @@ mod tests {
         log::set_logger(&LOGGER).expect("test logger should only be initialized once");
         log::set_max_level(log::LevelFilter::Info);
 
+        // A logger may format above TPL_CALLBACK, so the records must not be locked while it formats.
+        let mut tpl = MockTplServices::new();
+        tpl.expect_raise_tpl().returning(|_| {
+            assert!(!FORMATTING.get(), "the records should not be locked while the logger formats");
+            PreviousTpl::from_raw(patina::standard::efi::TPL_CALLBACK)
+        });
+        tpl.expect_restore_tpl().return_const(());
+
         let mut storage = Storage::new();
-        let recorder = Recorder::default();
+        let recorder = Recorder::new(Service::mock(Box::new(tpl)));
         let mut record = TestRecord::new(false, &TEST_CASE3, None);
         record.fail = 1;
         record.err_msg = Some("Failure");
-        recorder.update_record(record);
+        recorder.update_record(record).unwrap();
 
-        recorder.run_tests_and_report(&mut storage);
+        recorder.run_tests_and_report(&mut storage).unwrap();
 
         let messages = LOGGER.0.lock().expect("test log should not be poisoned");
         assert!(messages.iter().any(|message| message.contains("test_that_fails ... fail")));
@@ -825,16 +906,16 @@ mod tests {
         tr1.pass = 2;
         tr1.fail = 1;
         tr1.err_msg = Some("Failure 1");
-        recorder.update_record(tr1);
+        recorder.update_record(tr1).unwrap();
 
         let mut tr2 = TestRecord::new(false, &TEST_CASE3, None);
         tr2.pass = 0;
         tr2.fail = 2;
         tr2.err_msg = Some("Failure 2");
-        recorder.update_record(tr2);
+        recorder.update_record(tr2).unwrap();
 
         // Cannot guarantee order of records, so we will just check that the JSON string contains both records in the correct format.
-        let json = format!("{}", recorder.json());
+        let json = format!("{}", Recorder::json(&recorder.records.checked_lock().unwrap()));
         assert!(json.contains(r#"{"name":"test","pass":2,"fail":1,"skipped":false,"err_msg":"Failure 1"}"#));
         assert!(json.contains(r#"{"name":"test_that_fails","pass":0,"fail":2,"skipped":false,"err_msg":"Failure 2"}"#));
         assert!(json.starts_with('[') && json.ends_with(']'));
@@ -862,19 +943,24 @@ mod tests {
 
         let recorder = Recorder::default();
         let mut buffer = FixedBuffer { bytes: [0; 512], len: 0 };
-        write!(buffer, "{}", recorder.json()).unwrap();
+        write!(buffer, "{}", Recorder::json(&recorder.records.checked_lock().unwrap())).unwrap();
         assert_eq!(&buffer.bytes[..buffer.len], b"[]");
 
         let mut record = TestRecord::new(false, &TEST_CASE2, None);
         record.pass = 2;
-        recorder.update_record(record);
+        recorder.update_record(record).unwrap();
         let mut record = TestRecord::new(false, &TEST_CASE3, None);
         record.fail = 1;
         record.err_msg = Some("Failure");
-        recorder.update_record(record);
+        recorder.update_record(record).unwrap();
 
         buffer.len = 0;
-        write!(buffer, r#"{{"patina_on_system_unit_test_results":{}}}"#, recorder.json()).unwrap();
+        write!(
+            buffer,
+            r#"{{"patina_on_system_unit_test_results":{}}}"#,
+            Recorder::json(&recorder.records.checked_lock().unwrap())
+        )
+        .unwrap();
         assert_eq!(
             core::str::from_utf8(&buffer.bytes[..buffer.len]).unwrap(),
             r#"{"patina_on_system_unit_test_results":[{"name":"test","pass":2,"fail":0,"skipped":false,"err_msg":null},{"name":"test_that_fails","pass":0,"fail":1,"skipped":false,"err_msg":"Failure"}]}"#
